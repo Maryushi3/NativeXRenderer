@@ -5,6 +5,9 @@
 #include "machine.h"
 #include "queries.h"
 
+#include <cmath>
+#include <thread>
+#include <rex/thread.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
@@ -39,6 +42,12 @@
 #endif
 #include <windows.h>
 #endif
+
+REXCVAR_DEFINE_INT32(native_x_renderer_even_pacing, 0, "NativeXRenderer",
+                     "With the immediate present mode (a variable refresh rate display shows a frame as soon as the GPU "
+                     "has finished it): 1 = hold a finished frame until its turn in an even cadence, so frames that take "
+                     "the GPU longer and shorter are shown evenly (adds as much delay as the longer ones need); 2 = "
+                     "only measure when frames are finished; 3 = 1 and 2 by turns, 600 frames each; 0 = off");
 
 REXCVAR_DEFINE_STRING(native_x_renderer_present_mode, "", "NativeXRenderer",
                       "How frames reach the screen (D106, D107): empty = MAILBOX (no tearing, no wait for the "
@@ -582,11 +591,93 @@ void Device::ApplyPresentMode() {
                                                                             : "default (MAILBOX, else IMMEDIATE)");
 }
 
+namespace {
+
+// native_x_renderer_even_pacing: when each frame is shown. Used by the thread that presents only.
+class EvenPacing {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  // `arrival`: Present was called, `finished`: the GPU was done with the frame. Waits for the frame's turn.
+  void Wait(Clock::time_point arrival, Clock::time_point finished, int32_t mode) {
+    // The period is the game's (its vertical blank), not the arrivals': a frame held makes the next arrive later, and a
+    // period that followed them would keep a game slowed by a load slow.
+    if (--rate_check_ <= 0) {
+      rate_check_ = 600;
+      const double rate = rex::cvar::Query<double>("video_mode_refresh_rate");
+      period_ = 1000.0 / (rate >= 20.0 && rate <= 1000.0 ? rate : 60.0);
+    }
+    const bool in_time = last_arrival_ != Clock::time_point{} && Ms(arrival - last_arrival_) < period_ * 1.4;
+    last_arrival_ = arrival;
+    // The delay follows the frames that need the longest: up at once, down over a few seconds. It leaves the presenting
+    // thread time for the next frame's work.
+    const double most = period_ * 0.65;
+    const double needed = std::min(Ms(finished - arrival) + kMargin, most);
+    delay_ += (needed - delay_) * (needed > delay_ ? 0.25 : 0.002);
+    // The cadence: a period after the frame before, drawn gently to the arrivals' own. A frame that came late is shown
+    // at once, and the cadence starts again from it.
+    const Clock::time_point wanted = arrival + Duration(delay_);
+    Clock::time_point turn = turn_ + Duration(period_);
+    const double off = Ms(wanted - turn);
+    turn = !in_time || std::abs(off) > period_ * 0.5 ? wanted : turn + Duration(off * 0.05);
+    turn = std::min(turn, arrival + Duration(most));
+    turn_ = turn;
+    const bool hold = in_time && (mode == 1 || (mode == 3 && alternate_));
+    if (hold) {
+      const double left = Ms(turn - Clock::now());
+      if (left > kSpin) rex::thread::PreciseSleep(std::chrono::microseconds(int64_t((left - kSpin) * 1000.0)));
+      while (Clock::now() < turn) std::this_thread::yield();
+    }
+    Count(hold ? Clock::now() : finished, finished > turn, hold);
+  }
+
+ private:
+  static constexpr double kMargin = 0.3, kSpin = 0.7;  // ms
+  static double Ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+  static Clock::duration Duration(double ms) {
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms));
+  }
+  void Count(Clock::time_point shown, bool late, bool hold) {
+    if (last_shown_ != Clock::time_point{}) intervals_.push_back(Ms(shown - last_shown_));
+    last_shown_ = shown;
+    late_ += late;
+    if (intervals_.size() < 600) return;
+    double sum = 0.0, squares = 0.0;
+    for (double x : intervals_) sum += x;
+    const double mean = sum / double(intervals_.size());
+    for (double x : intervals_) squares += (x - mean) * (x - mean);
+    std::sort(intervals_.begin(), intervals_.end());
+    REXLOG_INFO("[native_x_renderer] even pacing {}: frames shown {:.2f} ms apart, sd {:.2f}, 1st percentile {:.2f}, "
+                "99th {:.2f}, max {:.2f}; delay {:.2f} ms, {} of 600 past their turn",
+                hold ? "on" : "off", mean, std::sqrt(squares / double(intervals_.size())), intervals_[6], intervals_[593],
+                intervals_.back(), delay_, late_);
+    intervals_.clear();
+    alternate_ = !alternate_;
+    late_ = 0;
+  }
+
+  double period_ = 1000.0 / 60.0, delay_ = 0.0;
+  int rate_check_ = 0;
+  bool alternate_ = false;
+  uint32_t late_ = 0;
+  Clock::time_point last_arrival_{}, turn_{}, last_shown_{};
+  std::vector<double> intervals_;
+} g_even_pacing;
+
+}  // namespace
+
 double Device::Present(bool wait, bool show) {
+  const auto arrival = std::chrono::steady_clock::now();
   queue_->Flush();
   ApplyPresentMode();
   context_->EnqueueSignal(frame_fence_, ++frame_);
   if (show) {
+    if (const int32_t pacing = REXCVAR_GET(native_x_renderer_even_pacing); pacing && present_mode_ == "immediate") {
+      // The frame goes to the GPU now and to the display (the swap chain's Present) at its turn.
+      context_->Flush();
+      frame_fence_->Wait(frame_);
+      g_even_pacing.Wait(arrival, std::chrono::steady_clock::now(), pacing);
+    }
     swap_chain_->Present(0);
   } else {
     // D172: what the swap chain's Present does besides presenting. No image was acquired for this frame (its back buffer
